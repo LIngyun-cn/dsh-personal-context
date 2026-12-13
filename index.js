@@ -10,7 +10,7 @@ import { PersonalContextService } from './lib/service.js'
 import { randomId } from './lib/fsx.js'
 
 export const name = 'personal-context'
-export const inject = ['tools', 'systemPrompt', 'commands', 'webServer']
+export const inject = ['tools', 'systemPrompt', 'commands']
 
 const TOOL_NAME = 'personal_context'
 const COMMAND_NAME = 'personal-context'
@@ -56,6 +56,8 @@ const ACTIONS = [
   'status',
   'overview',
   'context',
+  'timeline',
+  'review_master',
   'search',
   'archive',
   'archive_doc',
@@ -116,7 +118,7 @@ function parseCommandInput(rawInput) {
 }
 
 export function apply(ctx, config = {}) {
-  const service = new PersonalContextService(config)
+  const service = new PersonalContextService({ ...config, lazyAudit: true })
   const ready = service.init().catch(async (error) => {
     await service._setError(error).catch(() => {})
     throw error
@@ -149,18 +151,12 @@ export function apply(ctx, config = {}) {
     return `<personal-context note="本次会话按用户选择加载的长期记忆，可能过期；与用户当前说法冲突时以当前说法为准">\n${context.text}\n</personal-context>`
   }
 
-  ctx.effect(() => {
-    void ready
-      .then(() => service.maybeAudit())
-      .catch((error) => service._setError(error).catch(() => {}))
-    return () => {}
-  })
-
   /* ------------------------------------------------ pre-session context API */
 
-  const web = ctx.webServer
-  if (web && typeof web.register === 'function') {
-    ctx.effect(
+  ctx.inject(['webServer'], (webCtx) => {
+    const web = webCtx.webServer
+    if (!web || typeof web.register !== 'function') return
+    webCtx.effect(
       () =>
         web.register({
           kind: 'exact',
@@ -218,7 +214,7 @@ export function apply(ctx, config = {}) {
         }),
       'personal-context session api',
     )
-  }
+  })
 
   ctx.systemPrompt.section({
     name: 'personal-context',
@@ -254,6 +250,11 @@ export function apply(ctx, config = {}) {
           description: '敏感度标记；省略时继承主题。只影响展示，不改变注入行为',
         },
         createTopicTitle: { type: 'string', description: '主题不存在时用它创建新主题' },
+        supersedes: { type: 'string', description: 'save：被本记录更正/替代的旧记录 id' },
+        prevSummary: { type: 'string', description: 'save：可选的旧观点一句话快照（防止旧记录归档后断链）' },
+        changeReason: { type: 'string', description: 'save：观点或决策变化原因' },
+        includeSuperseded: { type: 'boolean', description: 'search：是否包含已被更正的历史条目（默认 false）' },
+        includeArchive: { type: 'boolean', description: 'search/timeline：是否包含归档历史记录' },
         force: { type: 'boolean', description: 'merge 时忽略阈值' },
         limit: { type: 'number', description: 'search/archive 返回条数' },
         deep: { type: 'boolean', description: 'archive：同时全文检索历史会话原文（较慢）' },
@@ -393,8 +394,9 @@ export function apply(ctx, config = {}) {
         const text = await buildSessionPrompt(choice)
         if (record.rev === rev) record.text = text
         if (!record.text) return
-        service.state.injected = Number(service.state.injected ?? 0) + 1
-        await service._saveState().catch(() => {})
+        await service._saveState((latest) => {
+          latest.injected = Number(latest.injected ?? 0) + 1
+        }).catch(() => {})
         if (!sectionReady && typeof agent.inject === 'function') {
           agent.inject({
             id: randomId('msg'),

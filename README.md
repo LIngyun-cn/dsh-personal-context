@@ -139,6 +139,8 @@ C:\Users\<你>\.dsh\personal-context\
 | `topics` / `topic` | 主题列表 / 单个主题详情（`id`） |
 | `save` | 保存记录：`text`、`kind`、`confidence`、`topic`、`title`、`source` |
 | `update` / `delete` | 按记录 `id` 修改或删除（删除会归档原文） |
+| `timeline` | 按主题追踪认知变化链（含归档与 `supersedes`/`prevSummary`） |
+| `review_master` | 标记 `MASTER.md` 已人工审阅并记录当前哈希 |
 | `merge` | 整理：`topic` 可选，`force` 忽略阈值 |
 | `audit` | 生成审计报告 |
 | `export` | 导出整库 |
@@ -312,7 +314,8 @@ node scripts/import-archive.mjs `
 - 档案原文按 30,000 字截断显示；需要完整原文时直接打开 `archive/txt/<id>.md`。
 - 档案是额外的只读文件，体积取决于导入量，会随 `Memory` 一起备份/导出/迁移；不需要时删除 `Memory/archive/` 即可。
 - 面板的读写通过会话命令完成，因此**需要至少一个打开的会话**；纯离线浏览可直接打开 Markdown 文件。
-- 新会话选择器依赖宿主的 `webServer` 服务与本机 JSON 路由；没有该服务时按钮仍显示，但保存会明确报错。路由使用同源校验和客户端标记，只允许本机同源页面读写「本会话加载什么」；它不是认证机制，本机其他进程仍可访问本地端口。
+- 宿主的 `webServer` 为**可选注入**：存在时自动注册 `/personal-context/session` 本机路由供新会话选择器使用；不存在时插件仍可正常激活并提供面板、命令与工具，仅不支持本机路由保存预会话选择。该路由只做同源校验与客户端标记，不是认证机制。
+- 本地 STDIO 只读 MCP 入口（`node mcp/server.mjs`，零外部依赖）：供外部兼容客户端以只读方式接入，强制默认拒绝（`allowedTopics` 白名单、`exposeMaster: false`、`exposeArchive: false`、自动拦截 `sensitive` 主题与条目）。
 - 会话选择只影响当前会话，不会自动转成长期记录；需要沉淀的内容仍由模型 `save` 或手动保存。
 - `MASTER.md` 是追加式，不做自动去重或改写；需要精简时请手动编辑。
 - 单用户、本地单机设计；没有多用户权限、加密和云同步。

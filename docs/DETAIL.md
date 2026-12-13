@@ -148,7 +148,7 @@ agent.ctx.systemPrompt.section({
 
 新会话 hero 有两个互相独立的一级入口：「记忆」只负责导入模式；「记录中 / 不记录中」按钮点击直接切换 `capture=true/false`，不弹二级页面。切换时先读取当前选择，沿用当前 `mode/topics` 再写回，因此不会重置导入模式；旧选择没有 `capture` 字段时按 `true` 处理。
 
-插件把 `webServer` 声明为硬依赖；宿主没有该服务时插件不会激活，选择器也不会出现。面板与工具本身不依赖该路由，但当前 bundle 以 Web 端为主要目标。
+插件把 `webServer` 声明为**可选注入**（`ctx.inject(['webServer'], ...)`）；宿主没有该服务时，插件仍正常激活，面板、命令与工具均可用，仅跳过本机预会话路由注册。
 
 ### 主动检索
 
@@ -218,9 +218,8 @@ agent.ctx.systemPrompt.section({
 }
 ```
 
-`status`：`current`（当前有效）、`open`（待解决）、`superseded`（已被修正）、`archived`（归档）。旧记录不删除；观点变化时新增记录并在正文写「此前为……」。
-`sensitivity`：`normal` / `important` / `sensitive`，可省略；省略时由 `getTopic` 用主题默认值补齐。`AGENTS.md` 与 `INDEX.md` 的 `pc:topic` / `pc:index` 也保存主题级 `sensitivity`。旧库首次以 0.4.0 启动时，`_ensureTree` 会只为缺少该字段的主题补写元数据，不改写 LOG 正文。
-默认规则在 `service.js` `defaultSensitivity(id,title)`：健康/身体/家庭/情绪/消费/兴趣 → `sensitive`，与 AI 的关系 → `important`，其余 `normal`。该字段只用于展示，不参与 `context()` 的筛选。
+`status`：`current`（当前有效）、`open`（待解决）、`superseded`（已被修正）、`archived`（归档）。旧记录不删除；观点变化时新增记录并可传 `supersedes` / `prevSummary` / `changeReason`，自动将旧记录标为 `superseded`，并在 `search` / `context({recent})` / `merge` 当前结论区中过滤旧观点，通过 `timeline` 串联演进链。
+`sensitivity`：`normal` / `important` / `sensitive`，可省略；省略时由 `getTopic` 用主题默认值补齐。`AGENTS.md` 与 `INDEX.md` 的 `pc:topic` / `pc:index` 也保存主题级 `sensitivity`。在 MCP 只读服务中，任何 `sensitive` 主题或条目都会被默认拒绝拦截，且 `_appendMasterLocked` 禁止向 `MASTER.md` 自动追加 `sensitive` 条目。
 
 `sanitizeBody` 会把正文里的 `-->` 和 `<!-- pc:entry` 转义，防止破坏注释边界。
 
@@ -312,4 +311,4 @@ agent.ctx.systemPrompt.section({
 
 ## 12. 版本
 
-`0.4.0`。协议版本 `DOC_VERSION = 1`；`INDEX` 的 `version` 字段用于未来迁移。变更协议时应递增并在 `_ensureTree` 中提供向后兼容读取。0.2.0 新增历史档案层（archive、archive_doc、档案页、导入脚本）；0.3.0 新增新会话「先选上下文」选择器、按会话的动态系统提示注入与本机 JSON 路由；0.4.0 新增主题/记录敏感度标记、180 天 + 120 份的备份保留与永久二级摘要、跨进程锁和写入前版本校验。`settings.version` 从 1 迁移到 2 时，仅调整备份保留默认值，不改写既有记忆正文。
+`0.5.0`。协议版本 `DOC_VERSION = 2`（支持 `pc:entry` 原字段 `raw` 透传、`supersedes`/`prevSummary`/`changeReason` 演进链与 `archive/LOG-*.md` marker 兼容解析）；新增 `lib/core.js` 零 DSH 依赖 Core 入口、`readOnly` 只读保护、`pc-root.json` ↔ `settings.json` 双向 `rootId` 指纹强校验，以及纯只读 STDIO MCP Server（`mcp/server.mjs`）。0.2.0 新增历史档案层；0.3.0 新增新会话选择器；0.4.0 新增敏感度标记、180 天/120 份备份摘要、跨进程锁与 CAS。`settings.version` 从 1 迁移到 2 时，仅调整备份保留默认值，不改写既有记忆正文。

@@ -10,9 +10,9 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PersonalContextService } from '../lib/service.js'
-import { parseLog } from '../lib/documents.js'
+import { parseArchiveLog, parseLog, renderLog } from '../lib/documents.js'
 import { extractCandidates } from '../lib/capture.js'
-import { acquireLock, fileStamp, writeAtomic, writeAtomicIfUnchanged } from '../lib/fsx.js'
+import { acquireLock, fileStamp, readTextRetry, writeAtomic, writeAtomicIfUnchanged } from '../lib/fsx.js'
 
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'pc-smoke-'))
 const home = path.join(tmp, 'home')
@@ -328,6 +328,159 @@ try {
   const releaseAgain = await acquireLock(root)
   await releaseAgain()
   ok('optimistic concurrency and the cross-process lock reject conflicting writes')
+
+  // --- v0.5.0 Step 1 & Step 2 regression tests ---
+
+  // 1. rootId fail-loud & legacy upgrade binding
+  const badHome = path.join(tmp, 'bad-home')
+  await fs.mkdir(badHome, { recursive: true })
+  await fs.writeFile(
+    path.join(badHome, 'settings.json'),
+    JSON.stringify({ version: 2, dataDir: path.join(tmp, 'missing-mem'), rootId: 'expected-root-id' }),
+    'utf8',
+  )
+  await assert.rejects(new PersonalContextService({ homeDir: badHome }).init(), (err) => err?.code === 'EPC_ROOT_MISMATCH')
+  assert.equal(await fs.stat(path.join(tmp, 'missing-mem')).then(() => true, () => false), false)
+
+  const legacyHome = path.join(tmp, 'legacy-upgrade')
+  const legacyMem = path.join(legacyHome, 'Memory')
+  await fs.mkdir(path.join(legacyMem, 'topics/general'), { recursive: true })
+  await fs.writeFile(path.join(legacyHome, 'settings.json'), JSON.stringify({ version: 2, dataDir: legacyMem }), 'utf8')
+  await fs.writeFile(path.join(legacyMem, 'MASTER.md'), '# 用户主文档\n', 'utf8')
+  await fs.writeFile(path.join(legacyMem, 'INDEX.md'), '# 主题索引\n<!-- pc:index {"version":1,"topics":[]} -->\n', 'utf8')
+  const upgradedSvc = new PersonalContextService({ homeDir: legacyHome })
+  await upgradedSvc.init()
+  assert.ok(upgradedSvc.settings.rootId)
+  const writtenMarker = JSON.parse(await fs.readFile(path.join(legacyMem, 'pc-root.json'), 'utf8'))
+  assert.equal(writtenMarker.rootId, upgradedSvc.settings.rootId)
+
+  // settings.json must not be rewritten unconditionally on normal init
+  const settingsPath = path.join(legacyHome, 'settings.json')
+  const beforeStamp = await fileStamp(settingsPath)
+  await new Promise((r) => setTimeout(r, 30))
+  await new PersonalContextService({ homeDir: legacyHome }).init()
+  assert.equal(await fileStamp(settingsPath), beforeStamp)
+  ok('rootId fail-loud prevents empty-tree creation and avoids unconditional settings rewrites')
+
+  // 2. Concurrent state CAS merge preserves external sessionChoices
+  const svcA = new PersonalContextService({ homeDir: legacyHome })
+  const svcB = new PersonalContextService({ homeDir: legacyHome })
+  await Promise.all([svcA.init(), svcB.init()])
+  await svcA.setSessionChoice({ sessionId: 'sess-alpha', mode: 'summary', capture: false })
+  await svcB.setSessionChoice({ sessionId: 'sess-beta', mode: 'recent', capture: true })
+  const diskState = JSON.parse(await fs.readFile(path.join(legacyHome, 'state.json'), 'utf8'))
+  assert.equal(diskState.sessionChoices['sess-alpha'].capture, false)
+  assert.equal(diskState.sessionChoices['sess-beta'].mode, 'recent')
+  ok('state CAS merge preserves concurrent sessionChoices across instances')
+
+  // 3. _appendMasterLocked blocks sensitive entries/topics & keywords update on save()
+  const sensSave = await service.save({
+    topic: 'health',
+    text: '记住：我今年体检血糖需要定期复查，不要喝含糖饮料。',
+    kind: 'preference',
+    confidence: 'high',
+    by: 'user',
+  })
+  assert.equal(sensSave.saved, true)
+  const masterContent = await fs.readFile(path.join(root, 'MASTER.md'), 'utf8')
+  assert.doesNotMatch(masterContent, /含糖饮料/)
+  const kwTopic = await service.save({
+    text: '2026-12-13 在 project-x 中使用 Rust 和 WebAssembly 构建插件核心。',
+    kind: 'fact',
+    topic: 'project-x',
+  })
+  assert.equal(kwTopic.saved, true)
+  const idxAfterSave = await service.listTopics()
+  const pxMeta = idxAfterSave.topics.find((t) => t.id === 'project-x')
+  assert.ok(Array.isArray(pxMeta.keywords) && pxMeta.keywords.includes('WebAssembly'))
+  ok('_appendMasterLocked skips sensitive items and save updates topic keywords immediately')
+
+  // 4. raw passthrough + readOnly + readTextRetry strict read
+  const customLog = renderLog({ id: 'raw-t', title: 'Raw' }, [
+    {
+      id: 'e_custom1',
+      kind: 'fact',
+      title: '测试透传',
+      text: '保留未来扩展字段',
+      at: '2026-12-13T00:00:00.000Z',
+      raw: { customTag: 'keep-me', extraNum: 7 },
+    },
+  ])
+  const parsedCustom = parseLog(customLog)
+  assert.equal(parsedCustom.entries[0].raw.customTag, 'keep-me')
+  assert.equal(renderLog({ id: 'raw-t', title: 'Raw' }, parsedCustom.entries).includes('"customTag":"keep-me"'), true)
+
+  const roSvc = new PersonalContextService({ homeDir: legacyHome, readOnly: true })
+  await roSvc.init()
+  await assert.rejects(roSvc.save({ text: '只读不能写入', kind: 'fact' }), (err) => err?.code === 'EPC_READONLY')
+  await assert.rejects(readTextRetry(path.join(tmp, 'nonexistent-retry.txt'), { retries: 1, delayMs: 5, allowMissing: false }))
+  ok('parseLog/renderLog preserve unknown raw fields and readOnly mode rejects writes')
+
+  // 5. supersedes + prevSummary + 3-place superseded filtering + timeline + legacy archive + audit
+  const evoTopic = await service.ensureTopic({ id: 'evo-demo', title: '演进测试' })
+  assert.equal(evoTopic.id, 'evo-demo')
+  const firstPlan = await service.save({
+    topic: 'evo-demo',
+    text: '2026-12-01 决定采用 SQLite 存储记忆库主体。',
+    kind: 'decision',
+    by: 'model',
+  })
+  const secondPlan = await service.save({
+    topic: 'evo-demo',
+    text: '2026-12-13 决定采用纯 Markdown 存储记忆库主体。',
+    kind: 'decision',
+    by: 'model',
+    supersedes: firstPlan.entry.id,
+    changeReason: '保持零依赖与人工直改可读性',
+  })
+  assert.equal(secondPlan.saved, true, 'high-similarity supersede must bypass 0.92 duplicate rejection')
+  assert.equal(secondPlan.entry.supersedes, firstPlan.entry.id)
+  assert.match(secondPlan.entry.prevSummary, /SQLite/)
+
+  const searchCur = await service.search({ query: 'SQLite 存储记忆库', topic: 'evo-demo', includeArchive: false })
+  assert.equal(searchCur.results.some((r) => r.id === firstPlan.entry.id), false)
+  const searchAll = await service.search({ query: 'SQLite 存储记忆库', topic: 'evo-demo', includeArchive: false, includeSuperseded: true })
+  assert.equal(searchAll.results.some((r) => r.id === firstPlan.entry.id), true)
+
+  const ctxRecent = await service.context({ recent: 10 })
+  assert.doesNotMatch(ctxRecent.text, /采用 SQLite 存储记忆库主体/)
+  assert.match(ctxRecent.text, /采用纯 Markdown 存储记忆库主体/)
+
+  // Legacy marker-free archive + deleted-*.md exclusion in timeline
+  await fs.mkdir(path.join(root, 'topics/evo-demo/archive'), { recursive: true })
+  await fs.writeFile(
+    path.join(root, 'topics/evo-demo/archive/LOG-2026-11-01-01.md'),
+    '# 演进测试 · 归档日志 2026-11-01\n\n### [idea] 早期文本设想\n\n最初只想做一个文本拼接脚本。\n\n记录时间：2026-11-01T08:00:00.000Z　来源：—　性质：想法\n\n---\n',
+    'utf8',
+  )
+  await fs.writeFile(
+    path.join(root, 'topics/evo-demo/archive/deleted-2026-12-05-9999.md'),
+    '# evo-demo · 已删除记录\n\n### 误删测试条目\n\n删除时间：2026-12-05T00:00:00.000Z\n\n不该出现在 timeline\n',
+    'utf8',
+  )
+  assert.equal(parseArchiveLog(await fs.readFile(path.join(root, 'topics/evo-demo/archive/LOG-2026-11-01-01.md'), 'utf8'))[0].id, null)
+
+  const tl = await service.timeline({ topic: 'evo-demo' })
+  assert.ok(tl.items.some((i) => i.archived && i.id === null && /文本拼接脚本/.test(i.text)))
+  assert.equal(tl.items.some((i) => /不该出现在 timeline/.test(i.text)), false)
+  assert.equal(tl.chains.length, 1)
+  assert.equal(tl.chains[0].from.id, firstPlan.entry.id)
+  assert.equal(tl.chains[0].to.id, secondPlan.entry.id)
+
+  const auditAfterEvo = await service.audit()
+  assert.equal(auditAfterEvo.duplicates, 0)
+  ok('supersedes/prevSummary bypass dedupe, filter superseded entries, build timeline, and skip audit false positives')
+
+  // 6. Lazy audit scheduling via lazyAudit: true
+  const lazyHome = path.join(tmp, 'lazy-audit')
+  const lazySvc = new PersonalContextService({ homeDir: lazyHome, lazyAudit: true })
+  await lazySvc.init()
+  assert.equal(lazySvc.state.lastAuditAt, '')
+  await lazySvc.status()
+  await new Promise((r) => setTimeout(r, 80))
+  const lazyDisk = JSON.parse(await fs.readFile(path.join(lazyHome, 'state.json'), 'utf8'))
+  assert.ok(lazyDisk.lastAuditAt)
+  ok('lazyAudit schedules maybeAudit asynchronously on first status/search without blocking init')
 
   console.log(`\n${passed} checks passed in ${root}`)
 } finally {

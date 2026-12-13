@@ -1,14 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-13
 
-- 许可证由 MIT 改为 Apache License 2.0，并新增 `NOTICE`。
-- README 末尾加入作者与项目声明。
-- 修复面板长期显示旧 `lastError`：成功写入后清除错误，删除已不存在的记录按幂等成功处理，失败时不再强行刷新主题。
-- 新会话的「不导入」快捷入口改为独立的「记录中 / 不记录中」一级开关：点击直接切换，不弹二级页面；与导入模式分开，不记录时自动捕获与模型写入停止，读取和已有记录不受影响，选择持久化并兼容旧会话。
-- 修复 `topics` 模式仍携带全量主题索引的问题：选定主题时只注入该主题的稳定概述，减少无关 token。
-- 自动捕获降噪：移除泛化的「我是」「我在」「我有」「今年」「目前」等事实线索；非显式记忆且含「作业/考试/题目/帮我/今天/现在」等临时词的句子不再入长期记忆。
-- 33 项冒烟测试。
+- **单端可靠性与防静默故障**：
+  - 新增 `pc-root.json` ↔ `settings.json` 双向 `rootId` 指纹强校验，缺失/不匹配时 fail-loud 拒写，禁止静默新建空库。
+  - 删除 `_ensureTree` 末尾无条件写 `settings.json`，改用 `_saveState` 重读合并 + CAS 防止多窗口互相覆写 `sessionChoices`，并记录 `lastStartedAt` 心跳与 `masterHash`。
+  - `webServer` 改为可选注入（`ctx.inject(['webServer'], ...)`），脱离 Web 宿主不再阻断加载。
+  - 修复 `_saveLocked` 与 `reindex` 未更新主题 `keywords` 的死代码；`audit()` 从启动移除改为首次 `status`/`search` 懒触发，并使用同主题前 60 字 bigram 倒排分桶 + 句级否定极性判断；`_pruneBackups` 仅在超限或疑似过期时才扫描 `meta.json`。
+  - `_appendMasterLocked` 禁止向 `MASTER.md` 自动追加 `sensitive` 主题或条目，新增 `review_master` 审阅哈希标记。
+- **Core 解耦与轻量认知变化链**：
+  - 导出零 DSH 依赖 Core 入口 `lib/core.js`，提供严格 `readOnly` 模式与 `readTextRetry`（容忍 Windows `rm → rename` 短窗口）。
+  - 协议升级至 `DOC_VERSION = 2`：`parseLog`/`renderLog` 保留 `raw` 透传不丢未知字段；`merge` 归档块写入 `pc:entry`，`parseArchiveLog` 兼容新旧归档日志。
+  - 新增 `supersedes` / `prevSummary` / `changeReason` 字段与 `timeline` 动作：放行显式修正、自动标记旧条目 `superseded`、并在 `search`/`context({recent})`/`merge` 中过滤旧观点。
+- **纯只读本地 STDIO MCP Server**：
+  - 新增 `mcp/server.mjs`（零依赖、`dsh-personal-context-mcp`），提供 `list_topics / search / context / topic / timeline` 五件套。
+  - 默认拒绝策略（`allowedTopics` 白名单、`exposeMaster: false`、`exposeArchive: false`、硬拦截主题与条目级 `sensitive`）。
+- 从 `0.4.0`（`1412afd`）集成来的既有改进（已于 0.4.0 后期落地并纳入本版基线）：Apache-2.0 许可证、`lastError` 清理与幂等删除、一级「记录中 / 不记录中」开关、`topics` 模式索引泄漏修复与捕获降噪。
 
 ## 0.4.0 — 2026-11-17
 
